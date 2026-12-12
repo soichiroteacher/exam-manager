@@ -3,7 +3,9 @@
 // 「名簿・アカウント管理_YYYY年度.json」から読み込む(全アプリ共通のルール「データファイルの置き方と自動バックアップ」)。
 // このアプリでは名簿を直さない(2026-10-26 ユーザー:「アカウント管理アプリからもってきてください」。
 // ../アプリ候補.md の「全体に効く案: 生徒名簿の元を1つにする」)。
-// 生徒は学籍番号(studentNo)で見分ける。転入出・進級・クラス替えで組・番号が変わっても、点数・配慮の記録は同じ生徒に付いたまま。
+// 生徒は、卒業まで変わらない「生徒管理番号」(manageNo。例 2026001)で見分ける(2026-12-12)。学籍番号(studentNo)は年・組・番号の4桁(1203)で、
+// 進級・クラス替えで変わり、別の生徒が同じ番号になるので、見分けるのには使わない(表示だけ)。
+// 転入出・進級・クラス替えで組・番号が変わっても、点数・配慮の記録は同じ生徒に付いたまま。
 // 転出・卒業した生徒は消さずに status を変え、記録を残す。
 
 // 在籍している生徒か(status がない古いデータは在籍とみなす)
@@ -23,23 +25,41 @@ function readAccountManagerRoster(obj){
   }
   const list = [], skipped = [];
   obj.students.forEach(s=>{
-    const name = String(s.name||'').trim(), no = String(s.studentNo||'').trim();
+    const name = String(s.name||'').trim(), no = String(s.studentNo||'').trim(), manageNo = String(s.manageNo||'').trim();
     const status = ['在籍','転出','卒業'].includes(s.status) ? s.status : '在籍';
     const label = (s.className||'')+' '+(s.number||'')+'番 '+name;
-    if(!no){ if(status==='在籍') skipped.push(label+'(学籍番号がない)'); return; }
+    if(!manageNo && !no){ if(status==='在籍') skipped.push(label+'(生徒管理番号がない)'); return; }
     const gc = parseClassName(s.className), num = toNum(s.number);
     if(status==='在籍' && (!gc || !(num>=0))){ skipped.push(label+'(クラスか出席番号が読めない)'); return; }
-    list.push({ studentNo:no, name, kana:String(s.kana||'').trim(), grade: gc ? gc.grade : 0, cls: gc ? gc.cls : 0, no: num>=0 ? num : 0, status, statusDate:String(s.statusDate||'') });
+    list.push({ manageNo, studentNo:no, name, kana:String(s.kana||'').trim(), grade: gc ? gc.grade : 0, cls: gc ? gc.cls : 0, no: num>=0 ? num : 0, status, statusDate:String(s.statusDate||'') });
   });
   return { list, skipped };
 }
 // 今の名簿と比べて、何が変わるかを調べる(まだ書き換えない)
 function planRosterImport(incoming){
-  const plan = { add:[], update:[], gradeChange:[], toLeft:[], missing:[], linked:[], same:0, newClasses:[] };
-  const byNo = new Map(state.students.filter(s=>s.studentNo).map(s=>[s.studentNo, s]));
+  const plan = { matched:[], add:[], update:[], gradeChange:[], toLeft:[], missing:[], linked:[], same:0, newClasses:[] };
   const used = new Set();
+  const key = t => String(t||'').normalize('NFKC').replace(/\s/g,'');
+  const samePerson = (s,n) => key(s.name)===key(n.name) || (key(s.kana)!=='' && key(s.kana)===key(n.kana));
+  const free = f => state.students.filter(s=>!used.has(s.id) && f(s));
+  // 番号で決まる生徒を先に全員決める(あとの「氏名で探す」で、ほかの生徒の分を取ってしまわないように)
+  const byManage = new Map();
   incoming.forEach(n=>{
-    let s = byNo.get(n.studentNo);
+    // 以前の名簿は、変わらない番号が学籍番号の欄に入っていた(名簿の元で生徒管理番号に移った)ので、そちらとも比べる
+    const s = n.manageNo ? free(s=>s.manageNo===n.manageNo)[0] || free(s=>!s.manageNo && s.studentNo===n.manageNo)[0]
+      : free(s=>s.studentNo && s.studentNo===n.studentNo)[0];   // 名簿の元がまだ生徒管理番号のない版のとき(今までどおり)
+    if(s){ used.add(s.id); byManage.set(n, s); }
+  });
+  incoming.forEach(n=>{
+    let s = byManage.get(n);
+    // まだ生徒管理番号を持っていない生徒を、はじめてつなぐとき: 学籍番号と氏名(かふりがな)が同じ、または、同じ学年でその氏名が1人だけ
+    if(!s && n.manageNo){
+      s = free(x=>!x.manageNo && x.studentNo && x.studentNo===n.studentNo && samePerson(x,n))[0];
+      if(!s && n.status==='在籍'){
+        const c = free(x=>!x.manageNo && x.studentNo && x.grade===n.grade && key(x.name)===key(n.name));
+        if(c.length===1 && incoming.filter(y=>y.grade===n.grade && key(y.name)===key(n.name)).length===1) s = c[0];
+      }
+    }
     // 学籍番号のない生徒(以前に貼り付けた名簿)は、学年・組・番号・氏名がすべて同じときだけ同じ生徒とみなしてつなぐ
     if(!s && n.status==='在籍'){
       s = state.students.find(x=>!x.studentNo && !used.has(x.id) && x.grade===n.grade && x.cls===n.cls && x.no===n.no && x.name.replace(/\s/g,'')===n.name.replace(/\s/g,''));
@@ -47,6 +67,7 @@ function planRosterImport(incoming){
     }
     if(!s){ if(n.status==='在籍') plan.add.push(n); return; }
     used.add(s.id);
+    plan.matched.push({ s, n });
     const was = isEnrolled(s);
     if(was && n.status!=='在籍'){ plan.toLeft.push({ s, n }); return; }
     if(n.status!=='在籍'){ if(s.status!==n.status) plan.update.push({ s, n }); else plan.same++; return; }
@@ -64,8 +85,9 @@ function planRosterImport(incoming){
   return plan;
 }
 function applyRosterImport(plan, fileName){
-  plan.linked.forEach(({ s, n })=>{ s.studentNo = n.studentNo; });
-  plan.add.forEach(n=> state.students.push({ id:newId('st'), studentNo:n.studentNo, grade:n.grade, cls:n.cls, no:n.no, name:n.name, kana:n.kana, status:'在籍', statusDate:'' }));
+  // 変わらない生徒にも番号を書く(次からは生徒管理番号だけで見分けられるように)
+  plan.matched.forEach(({ s, n })=>{ if(n.manageNo) s.manageNo = n.manageNo; s.studentNo = n.studentNo; });
+  plan.add.forEach(n=> state.students.push({ id:newId('st'), manageNo:n.manageNo, studentNo:n.studentNo, grade:n.grade, cls:n.cls, no:n.no, name:n.name, kana:n.kana, status:'在籍', statusDate:'' }));
   plan.update.concat(plan.toLeft).forEach(({ s, n })=>{
     s.studentNo = n.studentNo; s.name = n.name; s.kana = n.kana; s.status = n.status; s.statusDate = n.statusDate;
     if(n.status==='在籍'){ s.grade = n.grade; s.cls = n.cls; s.no = n.no; }   // 転出・卒業の生徒は、いたときの学年・組・番号のまま残す
@@ -90,7 +112,7 @@ function rosterPlanHtml(plan, skipped){
     + box('組・番号・氏名・ふりがななどが変わる生徒', plan.update.map(({s,n})=>sl(s)+' → '+(n.status==='在籍' ? nl(n) : esc(n.status))+((s.kana||'')!==n.kana ? '(ふりがな：'+esc(n.kana||'なし')+')' : '')))
     + box('転出・卒業になる生徒(記録は残し、点数の入力などからは外します)', plan.toLeft.map(({s,n})=>sl(s)+' → '+esc(n.status)+(n.statusDate?'('+esc(n.statusDate)+')':'')))
     + box('名簿の元にいない生徒(消さずに印を付けます。'+CONFIG.rosterAppName+'アプリで確かめてください)', plan.missing.map(sl), 'warn')
-    + box('学籍番号をつないだ生徒(以前に貼り付けた名簿と、学年・組・番号・氏名が同じ)', plan.linked.map(({n})=>nl(n)))
+    + box('番号をつないだ生徒(以前に貼り付けた名簿と、学年・組・番号・氏名が同じ)', plan.linked.map(({n})=>nl(n)))
     + box('読み込めなかった生徒', skipped.map(esc), 'warn')
     + (plan.newClasses.length ? '<div class="plan-box"><b>クラスの数を増やします：</b>'+esc(plan.newClasses.join('、'))+'</div>' : '')
     + '<p class="hint">変わらない生徒：'+plan.same+'人</p>';
@@ -101,7 +123,7 @@ async function importRosterFrom(file, note){
   try{ obj = parseDataText(await file.text()); }catch(e){ alert('ファイルを読めませんでした。'+CONFIG.rosterAppName+'アプリのデータファイル(「'+CONFIG.rosterAppName+'_YYYY年度.js」)を選んでください。\n'+e.message); return; }
   let res;
   try{ res = readAccountManagerRoster(obj); }catch(e){ alert(e.message); return; }
-  if(!res.list.some(n=>n.status==='在籍')){ alert('在籍している生徒が見つかりませんでした。\n'+(res.skipped.length ? '学籍番号やクラスが入っているか、'+CONFIG.rosterAppName+'アプリで確かめてください。' : '')); return; }
+  if(!res.list.some(n=>n.status==='在籍')){ alert('在籍している生徒が見つかりませんでした。\n'+(res.skipped.length ? '生徒管理番号やクラスが入っているか、'+CONFIG.rosterAppName+'アプリで確かめてください。' : '')); return; }
   const plan = planRosterImport(res.list);
   $('fmTitle').textContent = CONFIG.rosterAppName+'アプリの名簿を読み込む';
   $('fmBody').innerHTML = '<p class="hint">読み込むファイル：'+esc(file.name)+'</p>'+(note ? '<div class="plan-box warn">'+note+'</div>' : '')+rosterPlanHtml(plan, res.skipped);
@@ -185,7 +207,7 @@ TABS.roster = { render(){
   const g = view.rosterGrade, src = state.meta.rosterSource;
   const list = state.students.filter(s=>s.grade===g).sort((a,b)=> (isEnrolled(a)?0:1)-(isEnrolled(b)?0:1) || sortStudents(a,b));
   const counts = gs.map(x=>x+'年 '+state.students.filter(s=>s.grade===x && isEnrolled(s)).length+'人').join('　');
-  const noLink = state.students.filter(s=>!s.studentNo).length;
+  const noLink = state.students.filter(s=>!s.studentNo && !s.manageNo).length;
   let rows = '', lastCls = null;
   list.forEach(s=>{
     const on = isEnrolled(s);
@@ -195,12 +217,12 @@ TABS.roster = { render(){
   });
   const rn = esc(CONFIG.rosterAppName);
   $('tab-roster').innerHTML = '<section class="roster-src"><h2>名簿の元('+rn+'アプリ)</h2>'
-    + '<p>生徒の名簿は、<b>'+rn+'アプリの名簿</b>(そのアプリのフォルダの「'+rn+'_'+state.meta.fiscalYear+'年度.js」)から読み込みます。転入・転出・クラス替えなど名簿を直すときは、<b>'+rn+'アプリで直してから</b>、ここで「名簿を読み直す」を押してください。生徒は学籍番号で見分けるので、組や番号が変わっても点数や配慮の記録はずれません。</p>'
+    + '<p>生徒の名簿は、<b>'+rn+'アプリの名簿</b>(そのアプリのフォルダの「'+rn+'_'+state.meta.fiscalYear+'年度.js」)から読み込みます。転入・転出・クラス替えなど名簿を直すときは、<b>'+rn+'アプリで直してから</b>、ここで「名簿を読み直す」を押してください。生徒は、卒業まで変わらない「生徒管理番号」で見分けるので、組や番号が変わっても点数や配慮の記録はずれません。</p>'
     + '<p class="hint">最後に読み込んだ名簿：'+(src ? esc(src.fileName)+'('+new Date(src.importedAt).toLocaleString('ja-JP')+')' : 'まだ読み込んでいません')
     + '<br>共有サーバーで、このアプリと'+rn+'アプリのフォルダが並んでいれば、そのまま読めます。読めないときは、'+rn+'アプリのフォルダを選びます(このパソコン・ブラウザで一度)。この年度の名簿のファイルがなければ、一番新しい年度のものを読みます。</p>'
     + (editing ? '<div class="line"><button class="primary" data-act="reloadRoster">名簿を読み直す</button><button data-act="chooseRosterDir">名簿のフォルダを選ぶ</button><button data-act="importRoster">名簿のファイルを選んで読み込む</button></div>'
       : '<p class="hint warn-text">名簿を読み込むには、上の「✏ 編集する」を押してください。</p>')
-    + (noLink ? '<p class="warn-text">学籍番号がまだ付いていない生徒が '+noLink+'人います(以前に貼り付けた名簿)。名簿を読み込むと、学年・組・番号・氏名が同じ生徒に学籍番号を付けてつなぎます。</p>' : '')
+    + (noLink ? '<p class="warn-text">番号がまだ付いていない生徒が '+noLink+'人います(以前に貼り付けた名簿)。名簿を読み込むと、学年・組・番号・氏名が同じ生徒に番号を付けてつなぎます。</p>' : '')
     + '</section>'
     + '<div class="toolbar"><span class="seg">'+gs.map(x=>'<button data-act="rosterGrade" data-g="'+x+'"'+(x===g?' class="active"':'')+'>'+x+'年</button>').join('')+'</span>'
     + '<span class="hint">在籍：'+counts+'</span></div>'

@@ -97,8 +97,8 @@ function normalizeState(o){
   o.subjects = o.subjects.filter(s=>s && s.id).map(s=>({ id:String(s.id), name:String(s.name||''), core5:!!s.core5 }));
   o.teachers = (Array.isArray(o.teachers)?o.teachers:[]).filter(t=>t && t.id).map(t=>Object.assign({ name:'', kind:'教員', grade:0, subjects:[], noProctor:false }, t));
   o.teachers.forEach(t=>{ if(!CONFIG.teacherKinds.includes(t.kind)) t.kind = '教員'; t.grade = Number(t.grade)||0; if(!Array.isArray(t.subjects)) t.subjects = []; });
-  o.students = (Array.isArray(o.students)?o.students:[]).filter(s=>s && s.id).map(s=>Object.assign({ studentNo:'', grade:1, cls:1, no:1, name:'', kana:'', status:'在籍', statusDate:'' }, s));
-  o.students.forEach(s=>{ s.grade = Number(s.grade)||1; s.cls = Number(s.cls)||1; s.no = Number(s.no)||0; s.studentNo = String(s.studentNo||''); });
+  o.students = (Array.isArray(o.students)?o.students:[]).filter(s=>s && s.id).map(s=>Object.assign({ manageNo:'', studentNo:'', grade:1, cls:1, no:1, name:'', kana:'', status:'在籍', statusDate:'' }, s));
+  o.students.forEach(s=>{ s.grade = Number(s.grade)||1; s.cls = Number(s.cls)||1; s.no = Number(s.no)||0; s.studentNo = String(s.studentNo||''); s.manageNo = String(s.manageNo||''); });
   if(o.meta.rosterSource && typeof o.meta.rosterSource!=='object') o.meta.rosterSource = null;
   o.exams = (Array.isArray(o.exams)?o.exams:[]).filter(x=>x && x.id);
   const saved = state; state = o;   // normalizeExam は state の学年・教科を使うため、一時的に差し替える
