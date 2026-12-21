@@ -137,16 +137,26 @@ async function importRosterFrom(file, note){
 // 名簿のフォルダ(名簿・アカウント管理アプリのデータのフォルダ)から、名簿のファイルを決める。
 // 共通ルールは「一番新しい年度」。ただし、このファイルと同じ年度の名簿があればそちらを使う
 // (年度末に相手が新しい年度のファイルを作ったあとでも、今の年度のファイルに進級後の名簿を入れてしまわないように)。
+// 窓口(runServerTask)を通して読む。名簿のフォルダの一覧を見るのは、このボタンを押したときだけ
 async function readRosterFromDir(dir){
-  const files = await findYearFiles(dir, CONFIG.rosterAppName, ['js','json']);   // 以前の .json も読む
+  let files, file = null;
+  const fy = state.meta.fiscalYear;
+  let pick = null, same = null;
+  try{
+    await runServerTask('名簿のフォルダを読む', async ()=>{
+      files = await findYearFiles(dir, CONFIG.rosterAppName, ['js','json']);   // 以前の .json も読む
+      if(!files.length) return;
+      same = files.find(f=>f.fy===fy); pick = same || files[0];
+      const f = await pick.h.getFile();
+      file = new File([await f.text()], f.name);   // 中身はここで読んでおく(窓口の外で共有サーバーを読まないように)
+    });
+  }catch(e){ alert(serverErrText(e, '名簿のフォルダ「'+dir.name+'」を開けませんでした。', '共有サーバーにつながっているか確かめるか、「名簿のフォルダを選ぶ」で選び直してください。')); return; }
   if(!files.length){
     alert('名簿のフォルダ「'+dir.name+'」に、「'+CONFIG.rosterAppName+'_YYYY年度.js」の名前のファイルが見つかりませんでした。\n\n'+CONFIG.rosterAppName+'アプリのデータのフォルダを選んでいるか、そのアプリで新しい名前で保存し直してあるか確かめてください。\n(「名簿のファイルを選んで読み込む」で、ファイルを直接選ぶこともできます)');
     return;
   }
-  const fy = state.meta.fiscalYear;
-  const same = files.find(f=>f.fy===fy), pick = same || files[0];
   const note = same ? '' : '⚠ '+fy+'年度の名簿のファイルがないので、'+pick.fy+'年度のもの(一番新しい年度)を読み込みます。このデータファイルは '+fy+'年度のものです。';
-  await importRosterFrom(await pick.h.getFile(), note);
+  await importRosterFrom(file, note);
 }
 // 名簿のフォルダを選ぶ(パソコン・ブラウザごとに一度。IndexedDB に覚える)
 ACTIONS.chooseRosterDir = async ()=>{
@@ -156,7 +166,7 @@ ACTIONS.chooseRosterDir = async ()=>{
   try{ dir = await window.showDirectoryPicker({ id:'em-roster', mode:'read', ...(startIn ? { startIn } : {}) }); }
   catch(e){ if(e.name!=='AbortError') alert('フォルダを選べませんでした。\n'+e.message); return; }
   try{ await idbSet('rosterDir', dir); }catch(e){}
-  try{ await readRosterFromDir(dir); }catch(e){ alert('名簿を読めませんでした。\n'+e.message); }
+  await readRosterFromDir(dir);
 };
 ACTIONS.importRoster = async ()=>{
   if(!editing) return;
@@ -164,7 +174,10 @@ ACTIONS.importRoster = async ()=>{
     if(supportsFSA){
       let startIn; try{ startIn = (await idbGet('rosterDir')) || undefined; }catch(e){}
       const [h] = await window.showOpenFilePicker({ id:'em-rosterfile', types:[{ description:CONFIG.rosterAppName+'アプリの名簿', accept:{'text/javascript':['.js'], 'application/json':['.json','.dat']} }], ...(startIn?{startIn}:{}) });
-      await importRosterFrom(await h.getFile());
+      let file;
+      try{ file = await runServerTask('名簿のファイルを読む', async ()=>{ const f = await h.getFile(); return new File([await f.text()], f.name); }); }
+      catch(e){ alert(serverErrText(e, '名簿のファイルを読めませんでした。')); return; }
+      await importRosterFrom(file);
     } else {
       const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.js,.json,.dat';
       inp.onchange = ()=>{ if(inp.files[0]) importRosterFrom(inp.files[0]); };
@@ -179,11 +192,14 @@ async function readRosterByScript(){
   const fy = state.meta.fiscalYear, cur = currentFiscalYear();
   const years = [fy, cur+1, cur, cur-1].filter((y,i,a)=>a.indexOf(y)===i);
   const found = [];
-  for(const y of years){
-    const name = CONFIG.rosterAppName+'_'+y+'年度.js';
-    const o = await loadScriptData(CONFIG.rosterDir+'/'+name);
-    if(o){ found.push({ y, name, o }); if(y===fy) break; }
-  }
+  // 窓口を通す。1つ読み終わって(返事が来て)から次の年度を試す
+  await runServerTask('名簿の読み込み', async ()=>{
+    for(const y of years){
+      const name = CONFIG.rosterAppName+'_'+y+'年度.js';
+      const o = await loadScriptData(CONFIG.rosterDir+'/'+name);
+      if(o){ found.push({ y, name, o }); if(y===fy) break; }
+    }
+  }, CONFIG.scriptLoadTimeoutMs*years.length);
   if(!found.length) return false;
   const same = found.find(f=>f.y===fy), pick = same || found.sort((a,b)=>b.y-a.y)[0];
   const note = same ? '' : '⚠ '+fy+'年度の名簿のファイルがないので、'+pick.y+'年度のもの(一番新しい年度)を読み込みます。このデータファイルは '+fy+'年度のものです。';
@@ -192,13 +208,13 @@ async function readRosterByScript(){
 }
 ACTIONS.reloadRoster = async ()=>{
   if(!editing) return;
-  try{ if(await readRosterByScript()) return; }catch(e){}
+  if(serverIsBusy()){ alert(serverBusyMessage()); return; }
+  try{ if(await readRosterByScript()) return; }
+  catch(e){ if(e.serverBusy || e.serverTimeout){ alert(e.message); return; } }   // 混み合い・時間切れのときは、フォルダからも読みに行かない
   let dir; try{ dir = await idbGet('rosterDir'); }catch(e){}
   if(!dir){ ACTIONS.chooseRosterDir(); return; }
-  try{
-    if(!(await hasPerm(dir, 'read', true))) return;
-    await readRosterFromDir(dir);
-  }catch(e){ alert('名簿のフォルダ「'+dir.name+'」を開けませんでした。共有サーバーにつながっているか確かめるか、「名簿のフォルダを選ぶ」で選び直してください。\n'+e.message); }
+  if(!(await hasPerm(dir, 'read', true))) return;
+  await readRosterFromDir(dir);
 };
 
 TABS.roster = { render(){

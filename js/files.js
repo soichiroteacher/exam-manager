@@ -68,9 +68,10 @@ function loadScriptData(path){
 // フォルダの中のファイル(フォルダは除く)
 async function listFiles(dir){ const out = []; for await (const h of dir.values()){ if(h.kind==='file') out.push(h); } return out; }
 // 「アプリ名_YYYY年度.js」の名前のファイルを、年度の新しい順に返す(名簿を読むときも使う。exts で拡張子を足せる)
-async function findYearFiles(dir, appName, exts){
+async function findYearFiles(dir, appName, exts){ return yearFilesOf(await listFiles(dir), appName, exts); }
+function yearFilesOf(files, appName, exts){
   const re = new RegExp('^'+reEsc(appName)+'_(\\d{4})年度\\.('+(exts || ['js']).join('|')+')$', 'i');
-  return (await listFiles(dir)).map(h=>{ const m = h.name.match(re); return m ? { h, fy:Number(m[1]), js:/\.js$/i.test(h.name) } : null; })
+  return files.map(h=>{ const m = h.name.match(re); return m ? { h, fy:Number(m[1]), js:/\.js$/i.test(h.name) } : null; })
     .filter(Boolean).sort((a,b)=> b.fy-a.fy || (b.js?1:0)-(a.js?1:0));
 }
 async function hasPerm(h, mode, ask){
@@ -83,24 +84,27 @@ async function fileExists(dir, name){ try{ await dir.getFileHandle(name); return
 async function writeText(fh, text){ const w = await fh.createWritable(); await w.write(text); await w.close(); }
 
 //////////////////////// 自動バックアップ ////////////////////////
-// 本体の今の中身を、データのフォルダの「バックアップ」フォルダに写す(中身は同じ。キーだけバックアップのファイル名にする)。
-// daily=true のときは、その本体のその日のバックアップがすでにあれば何もしない(フォルダの中を見て決めるので、何人が編集しても1日1つ)。
-async function takeBackup(handle, fy, daily){
-  if(!dataDir || !handle || isSample || viewOnly) return false;
+// 本体の中身を、データのフォルダの「バックアップ」フォルダに写す(中身は同じ。キーだけバックアップのファイル名にする)。
+// どれも窓口(core.js の runServerTask)の中で呼ぶ。
+// 毎日のバックアップを取るかどうかは、ここではなく core.js の startEditingInner で、本体の meta.lastDailyBackup を見て決める
+// (以前は「バックアップ」フォルダの中を毎回すべて見ていたが、件数が増えると共有サーバーの負担になるのでやめた。2026-12-21)。
+async function takeBackupText(raw, fy){
+  if(!dataDir || isSample) throw new Error('データのフォルダが選ばれていません。');
   const bd = await dataDir.getDirectoryHandle(CONFIG.backupFolder, { create:true });
-  if(daily){
-    const pre = CONFIG.appName+'_'+fy+'年度_バックアップ_'+todayYmd()+'_';
-    for await (const name of bd.keys()) if(name.startsWith(pre)) return false;
-  }
-  const raw = await (await handle.getFile()).text();
   let name = backupName(fy), i = 2;
-  while(await fileExists(bd, name)) name = backupName(fy).replace(/\.js$/, '_'+(i++)+'.js');   // 同じ分に2回取ったとき
+  while(await fileExists(bd, name)) name = backupName(fy).replace(/\.js$/, '_'+(i++)+'.js');   // 同じ分に2回取ったとき(ふつうは1回で抜ける)
   let text; try{ text = toDataText(parseDataText(raw), name); }catch(e){ text = raw; }   // 読めない中身でも、そのまま控える
   await writeText(await bd.getFileHandle(name, { create:true }), text);
-  backupCountCache = null;
-  return true;
+  if(backupCountCache) backupCountCache.n = backupCountCache.n==null ? null : backupCountCache.n + 1;   // 数え直さずに1つ足す
+  return name;
 }
-// バックアップの数(このアプリの名前のもの)。設定タブに出す。数えられないときは null
+// 本体のファイルを読んでからバックアップを取る(復元の前・この内容に戻す前・新しい年度を作る前)
+async function takeBackup(handle, fy){
+  if(!dataDir || !handle || isSample) throw new Error('データのフォルダが選ばれていません。');
+  return takeBackupText(await (await handle.getFile()).text(), fy);
+}
+// バックアップの数(このアプリの名前のもの)。設定タブに出す。数えられないときは null。
+// フォルダの中を全部見るので、窓口の中で、数分に1回だけ呼ぶ(fillBackupCount)
 async function countBackups(){
   if(!dataDir) return null;
   try{
@@ -118,6 +122,7 @@ function afterBodyOpen(fy){
   renderAll();
 }
 // 見るだけの先生の起動: <script src> で 来年度・今年度・前年度 の本体を順に試す(フォルダの一覧はブラウザから見られないため)
+// 窓口の中で呼ぶ(openByScriptTask)。1年度分ずつ時間切れを付ける(読み込みそのものは取り消せないので、返事が来るまで次の年度へ進まない)
 async function openByScript(){
   const cur = currentFiscalYear();
   for(const fy of [cur+1, cur, cur-1]){
@@ -133,17 +138,30 @@ async function openByScript(){
   return false;
 }
 // 編集する先生: データのフォルダから本体を開く。戻り値: true=開いた / false=本体も移し替えるファイルもない
+// 本体を名前で直接探す(来年度・今年度・前年度)。フォルダの中の一覧は見ない(共有サーバーの負担を減らすため。2026-12-21)
+async function probeBody(){
+  const cur = currentFiscalYear();
+  for(const fy of [cur+1, cur, cur-1]){
+    try{ return { h: await dataDir.getFileHandle(bodyName(fy)), fy }; }
+    catch(e){ if(e.name!=='NotFoundError') throw e; }
+  }
+  return null;
+}
+// 窓口の中で呼ぶ
 async function openFromDataDir(){
-  const bodies = await findYearFiles(dataDir, CONFIG.appName);
-  if(bodies.length){
-    await openHandle(bodies[0].h, false);
-    afterBodyOpen(bodies[0].fy);
+  let body = await probeBody();
+  // 名前で見つからないとき(2年以上前のファイルしかない・移し替え前)だけ、フォルダの中の一覧を1回見る
+  let files = null;
+  if(!body){ files = await listFiles(dataDir); body = yearFilesOf(files, CONFIG.appName)[0] || null; }
+  if(body){
+    await openHandle(body.h, false);
+    afterBodyOpen(body.fy);
     return true;
   }
   // 今までのファイル(例:「定期テスト_2026年度.json」)からの移し替え: フォルダの中で一番新しい .json・.dat(バックアップは除く)を
   // 見るだけで開き、「定期テスト運営_YYYY年度.js の名前で保存し直してください」と案内する
   const cands = [];
-  for(const h of await listFiles(dataDir)){
+  for(const h of files){
     if(!/\.(json|dat)$/i.test(h.name) || isBackupName(h.name)) continue;
     try{ cands.push({ h, t:(await h.getFile()).lastModified }); }catch(e){}
   }
@@ -154,12 +172,21 @@ async function openFromDataDir(){
   }
   return false;
 }
-// フォルダを選んだあと・許可のボタンのあと
-async function tryOpenDataDir(){
+// フォルダを選んだあと・許可のボタンのあと(窓口を通す)。ms: 待つ長さ(起動のときは短め)
+async function tryOpenDataDir(ms){
   try{
-    if(await openFromDataDir()) return;
+    if(await runServerTask('データのフォルダを開く', openFromDataDir, ms)) return;
     state = null; renderStart('empty');
-  }catch(e){ state = null; renderStart('missing', e); }
+  }catch(e){
+    if(e.serverBusy){ alert(e.message); return; }   // 前の読み書きの返事待ち。画面はそのまま
+    state = null; renderStart('missing', e);
+  }
+}
+// 窓口の中で、フォルダから開き直す(保存し直す・新しく作るなどのあと)
+async function openDataDirInTask(){ if(!(await openFromDataDir())){ state = null; renderStart('empty'); } }
+// 見るだけの先生: <script src> で開く(窓口を通す)
+async function openByScriptTask(ms){
+  return runServerTask('データの読み込み', openByScript, ms || CONFIG.scriptLoadTimeoutMs*3);
 }
 // データのフォルダを選んでもらう。アプリと同じフォルダ(index.html がある)かを確かめる。選べたらフォルダを返す
 async function pickDataDir(){
@@ -168,7 +195,10 @@ async function pickDataDir(){
   let dir;
   try{ dir = await window.showDirectoryPicker({ id:'em-data', mode:'readwrite', ...(startIn ? { startIn } : {}) }); }
   catch(e){ if(e.name!=='AbortError') alert('フォルダを選べませんでした。\n'+e.message); return null; }
-  if(!(await fileExists(dir, 'index.html'))){
+  let hasIndex;
+  try{ hasIndex = await runServerTask('選んだフォルダを確かめる', ()=>fileExists(dir, 'index.html')); }
+  catch(e){ alert(serverErrText(e, 'フォルダを確かめられませんでした。')); return null; }
+  if(!hasIndex){
     alert('選んだフォルダ「'+dir.name+'」には、このアプリ(index.html)がありません。\n\n'+CONFIG.appName+'のアプリと同じフォルダ(index.html とデータのファイルがあるフォルダ)を選んでください。');
     return null;
   }
@@ -181,20 +211,20 @@ async function chooseDataDir(){
   const dir = await pickDataDir();
   if(!dir) return;
   if(editing && fileHandle && !isSample) await stopEditing();
+  if(editing) return;   // 編集を終えられなかった(返事待ちなど)
   await tryOpenDataDir();
 }
-// 編集を始める前に、本体のファイルに書き込めるようにする(<script src> で開いたときは、フォルダから同じ名前のファイルを探す)。
-// 「編集を始める」のボタンから呼ぶ(ブラウザの決まりで、フォルダ選び・許可の画面はボタンを押したときしか出せない)。
-async function ensureBodyHandle(){
+// 編集を始める前に、データのフォルダに書き込めるようにする(<script src> で開いたときは、ここでフォルダを選ぶ・許可する)。
+// 「編集を始める」などのボタンから、窓口の前に呼ぶ(ブラウザの決まりで、フォルダ選び・許可の画面はボタンを押したときしか出せない)。
+// 本体のファイル(fileHandle)は、このあと窓口の中で名前で開く(一覧は見ない)。
+async function ensureDataDirAccess(){
   if(fileHandle || isSample) return true;
   if(!supportsFSA || !supportsDir){ alert('このブラウザでは編集できません(見ることはできます)。編集するときは Chrome か Edge で開いてください。'); return false; }
   if(!dataDir){ if(!(await pickDataDir())) return false; }
   else if(!(await hasPerm(dataDir, 'readwrite', true))) return false;
-  try{ fileHandle = await dataDir.getFileHandle(currentName); }
-  catch(e){ alert('データのフォルダ「'+dataDir.name+'」に「'+currentName+'」が見つかりませんでした。\nアプリと同じフォルダを選び直してください(「設定」タブの「データのフォルダを選び直す」)。'); return false; }
   return true;
 }
-// 今のファイルを読み直す(上の「↻ 最新にする」)
+// 今のファイルを読み直す(上の「↻ 最新にする」。窓口の中で呼ぶ)
 async function reloadCurrent(){
   if(fileHandle){
     const fy = bodyYear, keepNotice = fileNotice, asView = viewOnly;
@@ -217,6 +247,9 @@ async function renderStart(mode, err){
   } else if(mode==='empty'){
     msg = '<p><b>データのフォルダ'+name+'には、まだ'+esc(CONFIG.appName)+'のデータファイルがありません。</b></p>'
       + '<p class="hint">年度のはじめに1回だけ「新しく作る」でデータファイル(1年分・全学年で1つ)を作ります。ほかのフォルダだったときは「データのフォルダを選ぶ」で選び直してください。</p>';
+  } else if(mode==='missing' && err && (err.serverTimeout || err.serverBusy)){
+    // 共有サーバーの返事がない(混み合っている)。押し直し・開き直しで読み書きを重ねないよう、待ってもらう
+    msg = '<p><b>データのファイルを開けませんでした。</b></p><p class="hint">'+esc(err.message).replace(/\n/g,'<br>')+'</p>';
   } else if(mode==='missing'){
     msg = '<p><b>データのフォルダ'+name+'を開けませんでした。</b></p>'
       + '<p class="hint">共有サーバーにつながっているか確かめてください。フォルダを移した・名前を変えたときは、「データのフォルダを選ぶ」で選び直してください。'+(err && err.message ? '<br>('+esc(err.message)+')' : '')+'</p>';
@@ -262,23 +295,28 @@ function renderFileNotice(){
 }
 ACTIONS.backToBody = async ()=>{
   if(dataDir && await hasPerm(dataDir, 'readwrite', true)){ await tryOpenDataDir(); return; }
-  if(!(await openByScript())) renderStart(dataDir ? 'perm' : 'none');
+  try{ if(!(await openByScriptTask())) renderStart(dataDir ? 'perm' : 'none'); }
+  catch(e){ alert(serverErrText(e, 'データのファイルを読めませんでした。')); }
 };
 
 // 今までのファイルを、決まった名前の本体として保存し直す(移し替え)
 ACTIONS.saveAsBody = async ()=>{
   if(!dataDir || !(await hasPerm(dataDir, 'readwrite', true))){ alert('データのフォルダに書き込む許可がありません。「データのフォルダを選ぶ」で選び直してください。'); return; }
   const fy = state.meta.fiscalYear, nb = bodyName(fy);
-  if(await fileExists(dataDir, nb)){ alert('「'+nb+'」はもうあります。上の「いつものファイルに戻る」を押してください。'); return; }
+  let exists;
+  try{ exists = await runServerTask('ファイルを確かめる', ()=>fileExists(dataDir, nb)); }catch(e){ alert(serverErrText(e, 'データのフォルダを確かめられませんでした。')); return; }
+  if(exists){ alert('「'+nb+'」はもうあります。上の「いつものファイルに戻る」を押してください。'); return; }
   if(!confirm('今開いている「'+currentName+'」の内容を、「'+nb+'」の名前で保存し直します。\nよろしいですか？')) return;
+  const oldName = currentName;
   try{
-    const oldName = currentName;
     const o = clone(state);
     o.editLock = { active:false, since:null, by:'', session:'' };
-    await writeText(await dataDir.getFileHandle(nb, { create:true }), toDataText(o, nb));
-    await tryOpenDataDir();
-    alert('「'+nb+'」の名前で保存し直しました。次からは、このファイルが開きます。\n\n古いファイル「'+oldName+'」は、そのまま残っています。内容を確かめてから、エクスプローラーで消してかまいません。');
-  }catch(e){ alert('保存し直せませんでした。\n'+e.message+'\n\n共有サーバーのフォルダに書き込む権限があるか確かめてください。'); }
+    await runServerTask('保存し直す', async ()=>{
+      await writeText(await dataDir.getFileHandle(nb, { create:true }), toDataText(o, nb));
+      await openDataDirInTask();
+    });
+  }catch(e){ alert(serverErrText(e, '保存し直せませんでした。', '共有サーバーのフォルダに書き込む権限があるか確かめてください。')); return; }
+  alert('「'+nb+'」の名前で保存し直しました。次からは、このファイルが開きます。\n\n古いファイル「'+oldName+'」は、そのまま残っています。内容を確かめてから、エクスプローラーで消してかまいません。');
 };
 
 // 見るだけで開いた内容を、同じ年度の本体に書き込む(先に本体のバックアップを取る)。
@@ -287,29 +325,44 @@ ACTIONS.restoreViewed = async ()=>{
   if(!viewOnly || !state) return;
   if(!dataDir || !(await hasPerm(dataDir, 'readwrite', true))){ alert('データのフォルダが選ばれていないか、書き込む許可がありません。「データのフォルダを選ぶ」で選んでから、もう一度開いてください。'); return; }
   const fy = state.meta.fiscalYear;
-  const bodies = await findYearFiles(dataDir, CONFIG.appName);
-  const target = bodies.find(b=>b.fy===fy);
+  // 同じ年度の本体を名前で開き(一覧は見ない)、一番新しい年度かどうか(来年度のファイルがあるか)も名前で確かめる
+  let target, newest, same, cur;
+  try{
+    await runServerTask('いつものファイルを読む', async ()=>{
+      try{ target = await dataDir.getFileHandle(bodyName(fy)); }catch(e){ if(e.name==='NotFoundError'){ target = null; return; } throw e; }
+      same = fileHandle ? await target.isSameEntry(fileHandle) : false;
+      newest = true;
+      for(const y of [currentFiscalYear()+1, currentFiscalYear(), fy+1]) if(y>fy && await fileExists(dataDir, bodyName(y))){ newest = false; break; }
+      if(!same) cur = (await readHandle(target)).obj;
+    });
+  }catch(e){ alert(serverErrText(e, 'いつものファイルを読めませんでした。')); return; }
   if(!target){ alert(fy+'年度のいつものファイル「'+bodyName(fy)+'」が、データのフォルダにありません。'); return; }
-  if(await target.h.isSameEntry(fileHandle)){ alert('このファイルは、'+fy+'年度のいつものファイルそのものです。'+(target!==bodies[0] ? '前の年度のファイルは見るだけです。' : '')); return; }
-  let cur;
-  try{ cur = (await readHandle(target.h)).obj; }catch(e){ alert('いつものファイルを読めませんでした。\n'+e.message); return; }
+  if(same){ alert('このファイルは、'+fy+'年度のいつものファイルそのものです。'+(!newest ? '前の年度のファイルは見るだけです。' : '')); return; }
   if(isLockFresh(cur.editLock) && !confirm('⚠ いま '+sensei(cur.editLock.by)+'が編集中です。戻すと、その先生の入力が消えることがあります。\nふつうは、相手が「編集を終える」まで待ってください。\n\nそれでも戻しますか？')) return;
   const name = (prompt('戻す人のお名前を入れてください(「編集の記録」に残ります)', editorName()) || '').trim();
   if(!name) return;
-  if(!confirm('いつものファイル「'+target.h.name+'」を、今見ている「'+currentName+'」の内容に戻します。\n\n戻す前のいつものファイルの内容は、「'+CONFIG.backupFolder+'」フォルダに控えを取ります。よろしいですか？')) return;
-  const keepView = viewOnly; viewOnly = false;   // takeBackup は見るだけのときは動かないので、いったん外す
-  try{ await takeBackup(target.h, fy, false); }
-  catch(e){ viewOnly = keepView; alert('いつものファイルの控え(バックアップ)を取れなかったので、戻すのをやめました。\n'+e.message); return; }
+  if(!confirm('いつものファイル「'+target.name+'」を、今見ている「'+currentName+'」の内容に戻します。\n\n戻す前のいつものファイルの内容は、「'+CONFIG.backupFolder+'」フォルダに控えを取ります。よろしいですか？')) return;
   const now = new Date().toISOString();
   const o = clone(state);
   o.editLock = { active:false, since:null, by:'', session:'' };
   o.editLog = (cur.editLog || []).concat([{ by:name, start:now, end:now }]).slice(-EDIT_LOG_MAX);   // 記録はいつものファイルのものを引き継ぐ
   o.meta.savedAt = now; o.meta.savedBy = name;
   try{ localStorage.setItem('em.editorName', name); }catch(e){}
-  try{ await writeText(target.h, toDataText(o, target.h.name)); }
-  catch(e){ viewOnly = keepView; alert('書き込めませんでした。\n'+e.message); return; }
-  if(target===bodies[0]){ await openHandle(target.h, false); afterBodyOpen(fy); }
-  else await openHandle(target.h, true);
+  // 戻す前のバックアップ → 書き込み → 開き直す を、窓口を1回だけ通して行う
+  let step = 'backup';
+  try{
+    await runServerTask('この内容に戻す', async ()=>{
+      await takeBackup(target, fy);
+      step = 'write';
+      await writeText(target, toDataText(o, target.name));
+      step = 'open';
+      if(newest){ await openHandle(target, false); afterBodyOpen(fy); }
+      else await openHandle(target, true);
+    });
+  }catch(e){
+    alert(serverErrText(e, step==='backup' ? 'いつものファイルの控え(バックアップ)を取れなかったので、戻すのをやめました。' : step==='write' ? '書き込めませんでした。' : '戻しましたが、開き直せませんでした。上の「↻ 最新にする」を押してください。'));
+    return;
+  }
   alert('戻しました。');
 };
 
@@ -324,14 +377,18 @@ async function doOpen(){
 }
 async function openPicked(h){
   if(editing && fileHandle && !isSample) await stopEditing();
-  // いつもの本体(一番新しい年度)を選んだときは、ふつうに開く
-  let body = null;
-  if(dataDir && await hasPerm(dataDir, 'readwrite', false)){ try{ body = (await findYearFiles(dataDir, CONFIG.appName))[0] || null; }catch(e){} }
-  const isBody = !!body && await body.h.isSameEntry(h);
+  if(editing) return;   // 編集を終えられなかった
+  const perm = !!dataDir && await hasPerm(dataDir, 'readwrite', false);
   try{
-    await openHandle(isBody ? body.h : h, !isBody);
-    if(isBody) afterBodyOpen(body.fy);
-  }catch(e){ alert('開けませんでした。\n'+e.message+'\n\n'+CONFIG.appName+'のデータファイル(.js。以前のものは .json)を選んでいるか確かめてください。'); }
+    await runServerTask('ファイルを開く', async ()=>{
+      // いつもの本体(一番新しい年度)を選んだときは、ふつうに開く。本体は名前で探す(一覧は見ない)
+      let body = null;
+      if(perm){ try{ body = await probeBody(); }catch(e){} }
+      const isBody = !!body && await body.h.isSameEntry(h);
+      await openHandle(isBody ? body.h : h, !isBody);
+      if(isBody) afterBodyOpen(body.fy);
+    });
+  }catch(e){ alert(serverErrText(e, '開けませんでした。', CONFIG.appName+'のデータファイル(.js。以前のものは .json)を選んでいるか確かめてください。')); }
 }
 
 //////////////////////// 新しく作る ////////////////////////
@@ -343,21 +400,23 @@ async function openNewDialog(){
   setTimeout(()=>$('nSchool').focus(), 30);
 }
 // 本体を作って開く(編集はまだ始めない。名前を入れて「編集する」から始めてもらう)
+// 窓口の中で呼ぶ
 async function createBody(s){
   const fy = s.meta.fiscalYear, nb = bodyName(fy);
   if(await fileExists(dataDir, nb)) throw new Error('「'+nb+'」はもうあります。');
   await writeText(await dataDir.getFileHandle(nb, { create:true }), toDataText(s, nb));
-  await tryOpenDataDir();
+  await openDataDirInTask();
 }
 $('nOk').addEventListener('click', async ()=>{
   const y = Number($('nYear').value);
   if(!(y>=2000 && y<=2100)){ $('nErr').textContent = '年度は西暦の数字(例：2026)で入れてください。'; return; }
   if(!(await hasPerm(dataDir, 'readwrite', true))){ $('nErr').textContent = 'データのフォルダに書き込む許可がありません。'; return; }
-  if(await fileExists(dataDir, bodyName(y))){ $('nErr').textContent = '「'+bodyName(y)+'」はもうあります。'; return; }
+  if(serverIsBusy()){ $('nErr').textContent = serverBusyMessage(); return; }
   if(editing && fileHandle && !isSample) await stopEditing();
+  if(editing) return;
   const s = emptyState(y);
   s.meta.schoolName = $('nSchool').value.trim();
-  try{ await createBody(s); }catch(e){ $('nErr').textContent = '作れませんでした。'+e.message; return; }
+  try{ await runServerTask('新しく作る', ()=>createBody(s)); }catch(e){ $('nErr').textContent = serverErrText(e, '作れませんでした。'); return; }
   closeOverlay('newOverlay');
   view.tab = 'settings'; savePref(); renderAll();
   alert('「'+bodyName(y)+'」を作りました。\n\n「✏ 編集する」を押してから、はじめに「設定」で学年・クラス数と先生を入れ、「名簿」で'+CONFIG.rosterAppName+'アプリの名簿を読み込んでください。');
@@ -373,16 +432,28 @@ ACTIONS.createNewYear = async ()=>{
   const fy = currentFiscalYear();
   if(!state || viewOnly) return;
   if(editing){ alert('先に「編集を終える」を押してください。'); return; }
-  if(!(await ensureBodyHandle())) return;   // <script src> で開いたときは、ここでフォルダを選ぶ・許可する
-  if(await fileExists(dataDir, bodyName(fy))){ await tryOpenDataDir(); return; }
+  if(!(await ensureDataDirAccess())) return;   // <script src> で開いたときは、ここでフォルダを選ぶ・許可する
+  let exists;
+  try{
+    exists = await runServerTask('新しい年度のファイルを確かめる', async ()=>{
+      if(!fileHandle) fileHandle = await dataDir.getFileHandle(currentName);
+      return fileExists(dataDir, bodyName(fy));
+    });
+  }catch(e){ alert(serverErrText(e, 'データのフォルダを確かめられませんでした。')); return; }
+  if(exists){ await tryOpenDataDir(); return; }
   if(!confirm(fy+'年度のデータファイル「'+bodyName(fy)+'」を作ります。\n\n引き継ぐもの：学校名・学年とクラスの数・別室・延長の基本・教科・先生とサポーター\n引き継がないもの：生徒の名簿・テストの回・点数・配慮の必要な生徒・編集の記録\n\n'+bodyYear+'年度のファイルはそのまま残ります。作りますか？')) return;
-  try{ await takeBackup(fileHandle, bodyYear, false); }   // 作る前に、今の本体のバックアップを取る
-  catch(e){ alert('今のファイルの控え(バックアップ)を取れなかったので、作るのをやめました。\n'+e.message); return; }
   const s = emptyState(fy), m = state.meta;
   ['schoolName','grades','rooms','extendRate','extendPlus'].forEach(k=> s.meta[k] = clone(m[k]));
   s.subjects = clone(state.subjects);
   s.teachers = clone(state.teachers);
-  try{ await createBody(s); }catch(e){ alert('作れませんでした。\n'+e.message); return; }
+  // 作る前に今の本体のバックアップを取り、それから作る(窓口を1回だけ通す)
+  let backed = false;
+  try{
+    await runServerTask('新しい年度のファイルを作る', async ()=>{
+      await takeBackup(fileHandle, bodyYear); backed = true;
+      await createBody(s);
+    });
+  }catch(e){ alert(serverErrText(e, backed ? '作れませんでした。' : '今のファイルの控え(バックアップ)を取れなかったので、作るのをやめました。')); return; }
   view.tab = 'settings'; savePref(); renderAll();
   alert(fy+'年度のファイルを作りました。\n\n「✏ 編集する」を押してから、\n・「設定」で先生の所属学年・担当教科を新しい年度に合わせて直す(転入・転出した先生も)\n・「名簿」で'+CONFIG.rosterAppName+'アプリの'+fy+'年度の名簿を読み込む\nをしてください。');
 };
@@ -398,14 +469,21 @@ function fileInfoHtml(){
     + '<br>バックアップはアプリでは消しません。増えてきたら、エクスプローラーで古いものから消してください。戻したいときは、上の「開く」でバックアップのファイルを選び、「この内容に戻す」を押します。'
     + '<br>データのファイル(.js)は、ダブルクリックせず、このアプリから開いてください(Windows がプログラムとして動かそうとして、エラーの画面が出ます。中身は壊れません)。</p>';
 }
-// 設定タブは入力のたびに描き直すので、共有サーバーのフォルダを毎回数えないよう、30秒は前の数を使う
-let backupCountCache = null;
+// 設定タブは入力のたびに描き直すので、共有サーバーのフォルダを毎回数えないよう、数分(CONFIG.backupCountGapMs)は前の数を使う。
+// 前の読み書きの返事待ちのときは数えない(前の数があればそれを出す)。バックアップを取ったときは、数え直さずに1つ足す(takeBackupText)
+let backupCountCache = null, backupCounting = false;
 async function fillBackupCount(){
   const el = $('backupCount'); if(!el || isSample || !dataDir) return;
+  const show = ()=>{ const b = $('backupCount'); if(!b || !backupCountCache) return; const n = backupCountCache.n;
+    b.textContent = n==null ? '(数えられませんでした)' : n+'個(「'+CONFIG.backupFolder+'」フォルダ)'; };
   if(!(await hasPerm(dataDir, 'readwrite', false))){ el.textContent = '(フォルダの許可がないため数えられません)'; return; }
-  if(!backupCountCache || Date.now()-backupCountCache.t > 30000) backupCountCache = { t:Date.now(), n: await countBackups() };
-  const n = backupCountCache.n;
-  if($('backupCount')) $('backupCount').textContent = n==null ? '(数えられませんでした)' : n+'個(「'+CONFIG.backupFolder+'」フォルダ)';
+  if(backupCountCache && Date.now()-backupCountCache.t < CONFIG.backupCountGapMs){ show(); return; }
+  if(backupCounting || serverIsBusy()){ if(backupCountCache) show(); else el.textContent = '(あとで数えます)'; return; }
+  backupCounting = true;
+  try{ backupCountCache = { t:Date.now(), n: await runServerTask('バックアップの数を数える', countBackups) }; }
+  catch(e){ backupCountCache = { t:Date.now(), n:null }; }   // 失敗しても数分は数え直さない
+  finally{ backupCounting = false; }
+  show();
 }
 ACTIONS.chooseDataDir = ()=> chooseDataDir();
 
@@ -421,7 +499,8 @@ $('bnPerm').addEventListener('click', async ()=>{
 async function bootFiles(){
   renderAll();
   try{ dataDir = supportsDir ? ((await idbGet('dataDir')) || null) : null; }catch(e){}
-  if(dataDir && await hasPerm(dataDir, 'readwrite', false)){ await tryOpenDataDir(); return; }
-  if(await openByScript()) return;
+  if(dataDir && await hasPerm(dataDir, 'readwrite', false)){ await tryOpenDataDir(CONFIG.startupTimeoutMs); return; }
+  try{ if(await openByScriptTask()) return; }
+  catch(e){ state = null; renderStart('missing', e); return; }
   renderStart(dataDir ? 'perm' : 'none');   // 本体が見つからない(はじめて・今までの .json から移すとき)
 }

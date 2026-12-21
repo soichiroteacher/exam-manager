@@ -213,3 +213,5 @@ table.grid tr.left td{ background:#f0f0f0; color:#888; }
 .tour-card .tour-foot .note{ margin-right:auto; font-size:13px; color:var(--sub); }
 .tour-card .tour-x{ position:absolute; top:10px; right:10px; padding:2px 8px; }
 .roster td.kana{ color:var(--sub); font-size:14px; }
+/* 共有サーバーの返事を待っているときの表示(押し直さないでもらうため) */
+.server-wait{ font-size:14px; font-weight:bold; color:#8a5a00; background:var(--caution-soft); border:1px solid #d9b100; border-radius:12px; padding:2px 10px; }

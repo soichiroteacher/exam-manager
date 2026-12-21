@@ -432,8 +432,8 @@ function importBackup(){
     if(o.meta.fiscalYear !== state.meta.fiscalYear && !confirm('「'+name+'」は '+o.meta.fiscalYear+'年度のデータです。今開いているのは '+state.meta.fiscalYear+'年度のファイルです。\nそれでも読み込みますか？')) return;
     if(!confirm('「'+name+'」の内容で、今のデータを置き換えます。よろしいですか？\n(置き換える前の今の内容は、データのフォルダの「'+CONFIG.backupFolder+'」フォルダに控えを取ります)')) return;
     if(fileHandle){
-      try{ await takeBackup(fileHandle, bodyYear, false); }
-      catch(e){ alert('今の内容の控え(バックアップ)を取れなかったので、読み込むのをやめました。\n'+e.message+'\n\n共有サーバーにつながっているか確かめてください。'); return; }
+      try{ await runServerTask('復元の前のバックアップ', ()=>takeBackup(fileHandle, bodyYear)); }
+      catch(e){ alert(serverErrText(e, '今の内容の控え(バックアップ)を取れなかったので、読み込むのをやめました。', '共有サーバーにつながっているか確かめてください。')); return; }
     }
     o.editLock = state.editLock; // 編集中の印と編集の記録は今のものを引き継ぐ
     o.editLog = state.editLog;
@@ -462,6 +462,59 @@ function isLockFresh(lock){
   const t = new Date(lock.since).getTime();
   return Number.isFinite(t) && Date.now()-t < lockStaleMs();
 }
+//////////////////////// 共有サーバーへの読み書きの窓口(2026-12-21) ////////////////////////
+// 全アプリ共通のルール「共有サーバーに負担をかけない」。行事予定アプリで「編集する」→「許可する」の後に固まり、
+// 共有サーバー全体が重くなったことから決めた(お手本は school-events の runServerTask)。
+// ブラウザが一度サーバーに出した読み書きは、アプリから取り消せない。時間切れで「待つのをやめる」だけだと、
+// 押し直し・自動保存・編集中の印の保存のたびに、終わっていない読み書きの上に次が積み重なる。
+// そこで、共有サーバーを読み書きする仕事はすべてこの窓口を通し、前の仕事が本当に終わる(返事が来る)までは、
+// 時間切れのあとでも次を始めない。自動ではやり直さない。
+// ※ 窓口の中(fn の中)では、confirm・alert・prompt を出さない(待っている間に時間切れになるため)。確かめるのは窓口の外で。
+let serverTask = null;   // いまサーバーの返事を待っている仕事 { label, since }
+function serverIsBusy(){ return !!serverTask; }
+function serverBusyMessage(){
+  const label = serverTask ? serverTask.label : '';
+  const sec = serverTask ? Math.round((Date.now()-serverTask.since)/1000) : 0;
+  return '共有サーバーの返事を待っています('+label+(sec ? '・'+sec+'秒前から' : '')+')。\n\n'
+    + '共有サーバーが混み合っているようです。押し直したり、ページを開き直したりせず、数分待ってからもう一度試してください。\n'
+    + '(押し直すと、サーバーへの読み書きが重なって、さらに重くなります)';
+}
+function withTimeout(promise, ms, label){
+  let t;
+  return Promise.race([promise, new Promise((_,ng)=>{ t = setTimeout(()=>{
+    const e = new Error('共有サーバーから返事がありません('+label+'・'+Math.round(ms/1000)+'秒)。\n\n共有サーバーが混み合っているようです。押し直したり、ページを開き直したりせず、数分待ってからもう一度試してください。');
+    e.serverTimeout = true; ng(e);
+  }, ms); })]).finally(()=>clearTimeout(t));
+}
+// fn を共有サーバーの仕事として1つだけ動かす。動いているものがあれば始めずに失敗(e.serverBusy)を返す。
+// ms を過ぎたら待つのをやめる(e.serverTimeout)。仕事そのものは裏で終わるまで窓口をふさいだまま。
+function runServerTask(label, fn, ms){
+  if(serverIsBusy()){ const e = new Error(serverBusyMessage()); e.serverBusy = true; return Promise.reject(e); }
+  const task = { label, since:Date.now() };
+  serverTask = task;
+  // 1秒たっても終わらなければ、何を待っているかを上に出す(何も出ないと、押し直されて読み書きが重なるため)
+  const showTimer = setTimeout(()=>showServerWait(task), 1000);
+  const p = Promise.resolve().then(fn);
+  p.then(()=>{}, ()=>{}).then(()=>{ clearTimeout(showTimer); if(serverTask===task){ serverTask = null; showServerWait(null); } });
+  return withTimeout(p, ms || CONFIG.serverTimeoutMs, label);
+}
+let serverWaitTimer = null;
+function showServerWait(task){
+  const el = $('serverWait'); if(!el) return;
+  clearInterval(serverWaitTimer);
+  if(!task || serverTask!==task){ el.hidden = true; return; }
+  const draw = ()=>{ const sec = Math.round((Date.now()-task.since)/1000);
+    el.textContent = '⏳ 共有サーバーの返事を待っています('+task.label+'・'+sec+'秒)。押し直さずにお待ちください';
+  };
+  draw(); el.hidden = false;
+  serverWaitTimer = setInterval(()=>{ if(serverTask!==task){ clearInterval(serverWaitTimer); el.hidden = true; } else draw(); }, 1000);
+}
+// 窓口の失敗(混み合い・時間切れ)なら、その文をそのまま出す。それ以外は「何が起きたか」+ どうすればよいか
+function serverErrText(e, what, todo){
+  if(e && (e.serverBusy || e.serverTimeout)) return e.message;
+  return what+'\n'+(e && e.message ? e.message : '')+(todo ? '\n\n'+todo : '');
+}
+
 async function readHandle(handle){
   const f = await handle.getFile();
   return { obj: normalizeState(parseDataText(await f.text())), modified: f.lastModified };
@@ -475,19 +528,15 @@ async function openHandle(handle, asView){
   setStatus('');
   renderAll();
 }
-// ほかの人が保存したかもしれない内容を、書き込む前に確かめる
+// 書き込む。ほかの人が保存したかもしれない内容を、書き込む前に確かめる(更新日時だけを見る。中身は食い違ったときだけ読む)。
+// 窓口(runServerTask)の中で呼ぶ。食い違ったときは書かずに { conflict:true, by } を返す(確かめるのは窓口の外の saveNow)。
 async function writeFile(opts){
   if(!fileHandle || isSample || viewOnly) return;
   const f = await fileHandle.getFile();
   if(lastKnownModified && f.lastModified !== lastKnownModified && !(opts && opts.force)){
     let other = null;
     try{ other = parseDataText(await f.text()); }catch(e){}
-    const by = other && other.meta && other.meta.savedBy;
-    if(!confirm('このファイルは、あなたが開いたあとに'+(by ? sensei(by)+'が' : 'ほかの場所で')+'保存しています。\nこのまま保存すると、そちらの変更は消えてしまいます。\n\n保存しますか？(「キャンセル」を押すと保存しません。その場合は、入力した内容を紙などに控えてから、ページを開き直して入力し直してください)')){
-      clearTimeout(autosaveTimer);
-      setStatus('保存を中止しました(ほかの人の変更があるため)', 'dirty');
-      return false;
-    }
+    return { conflict:true, by: other && other.meta && other.meta.savedBy };
   }
   state.meta.savedAt = new Date().toISOString();
   state.meta.savedBy = editorName();
@@ -511,11 +560,26 @@ function touchEditLog(now){
   if(e) e.end = now; else state.editLog.push(Object.assign({}, myLog));
   if(state.editLog.length > EDIT_LOG_MAX) state.editLog = state.editLog.slice(-EDIT_LOG_MAX); // 古いものから消す
 }
+// 窓口を通して保存する。ほかの人の保存と食い違ったときは、窓口の外で確かめてから、もう一度窓口を通して書く。
+// 戻り値: true=保存した / false=やめた / undefined=保存するものがない
+async function saveNow(label, opts){
+  let r = await runServerTask(label, ()=>writeFile(opts));
+  if(r && r.conflict){
+    if(!confirm('このファイルは、あなたが開いたあとに'+(r.by ? sensei(r.by)+'が' : 'ほかの場所で')+'保存しています。\nこのまま保存すると、そちらの変更は消えてしまいます。\n\n保存しますか？(「キャンセル」を押すと保存しません。その場合は、入力した内容を紙などに控えてから、ページを開き直して入力し直してください)')){
+      clearTimeout(autosaveTimer);
+      setStatus('保存を中止しました(ほかの人の変更があるため)', 'dirty');
+      return false;
+    }
+    r = await runServerTask(label, ()=>writeFile(Object.assign({}, opts, { force:true })));
+  }
+  if(r===true) lastLockStamp = Date.now();
+  return r;
+}
 async function doSave(){
   if(!editing || isSample || !fileHandle) return;
   clearTimeout(autosaveTimer);
-  try{ await writeFile(); }
-  catch(e){ setStatus('保存できませんでした', 'dirty'); alert('保存できませんでした。\n'+e.message+'\n\n共有サーバーにつながっているか確かめてから、もう一度「保存」を押してください。'); }
+  try{ await saveNow('保存'); }
+  catch(e){ setStatus('保存できませんでした', 'dirty'); alert(serverErrText(e, '保存できませんでした。', '共有サーバーにつながっているか確かめてから、もう一度「保存」を押してください。')); }
 }
 let autosaveTimer = null;
 function markDirty(){
@@ -525,11 +589,17 @@ function markDirty(){
   setStatus('保存待ち…', 'dirty');
   // 生徒の名前が入るので、ブラウザ(localStorage)には控えを残さない(共有のパソコンで他人に見られないように)
   if(!fileHandle) return;
+  // 入力が落ち着いてから書く(入力のたびに書かない)
   clearTimeout(autosaveTimer);
-  autosaveTimer = setTimeout(async ()=>{
-    try{ await writeFile(); lastLockStamp = Date.now(); }
-    catch(e){ setStatus('自動保存できませんでした。共有サーバーにつながっているか確かめて「保存」を押してください', 'dirty'); }
-  }, CONFIG.autosaveDelayMs);
+  autosaveTimer = setTimeout(runAutosave, CONFIG.autosaveDelayMs);
+}
+// 自動保存。前の読み書きがまだ終わっていなければ、重ねずに少し後でやり直す(2026-12-21)
+function runAutosave(){
+  if(!editing || !fileHandle || isSample || !dirty) return;
+  if(serverIsBusy()){ clearTimeout(autosaveTimer); autosaveTimer = setTimeout(runAutosave, 5000); return; }
+  saveNow('自動保存').catch(e=>{
+    setStatus(e.serverTimeout ? '共有サーバーの返事がないため、保存できたか分かりません。数分待ってから「保存」を押してください' : '自動保存できませんでした。共有サーバーにつながっているか確かめて「保存」を押してください', 'dirty');
+  });
 }
 async function confirmDiscard(){
   if(!dirty || !editing) return true;
@@ -548,20 +618,48 @@ function openEditDialog(){
   openOverlay('editOverlay');
   setTimeout(()=> ($('eName').value ? $('eOk') : $('eName')).focus(), 30);
 }
+let editStarting = false;   // 「編集を始める」の準備中(2回押しても重ねないため)
 async function startEditing(){
+  if(editStarting) return;
   const name = $('eName').value.trim();
   if(!name){ $('eErr').textContent = 'お名前を入れてください。'; return; }
   try{ localStorage.setItem('em.editorName', name); }catch(e){}
-  // ほかの先生が保存した最新の内容から編集を始める(古い画面のまま編集して、相手の変更を消してしまわないように)
-  if(!isSample && !(await ensureBodyHandle())) return;   // <script src> で開いたときは、ここでフォルダを選ぶ・許可する(files.js)
-  if(fileHandle && !isSample){
+  if(!isSample && serverIsBusy()){ $('eErr').textContent = serverBusyMessage(); return; }
+  editStarting = true; $('eOk').disabled = true;
+  try{ await startEditingInner(name); }
+  finally{ editStarting = false; $('eOk').disabled = false; }
+}
+async function startEditingInner(name){
+  // <script src> で開いたときは、ここでフォルダを選ぶ・許可する(files.js。ボタンを押したときしか出せないため、窓口の前に)
+  if(!isSample && !(await ensureDataDirAccess())) return;
+  let backupErr = null, tookBackup = false;
+  if(!isSample){
+    // 編集の準備(窓口を1回だけ通す): 本体のファイルを名前で開く(一覧は見ない) → 最新を1回だけ読む → その日のバックアップ。
+    // ほかの先生が保存した最新の内容から編集を始める(古い画面のまま編集して、相手の変更を消してしまわないように)。
+    $('eErr').textContent = '共有サーバーのデータを読んでいます…';
     try{
-      const { obj, modified } = await readHandle(fileHandle);
-      state = obj; lastKnownModified = modified;
-    }catch(e){ $('eErr').textContent = 'データファイルを読み直せませんでした。共有サーバーにつながっているか確かめてください。('+e.message+')'; return; }
-    // 自動バックアップ: その日のバックアップがまだなければ、編集を始める前の状態を1つ取る(何人が編集しても1日1つ)
-    try{ await takeBackup(fileHandle, bodyYear, true); }
-    catch(e){ if(!confirm('今日のバックアップを取れませんでした。\n('+e.message+')\n\nデータのフォルダの中に「'+CONFIG.backupFolder+'」フォルダを作れるか(書き込む権限があるか)確かめてください。\n\nバックアップなしで編集を始めますか？')) return; }
+      await runServerTask('編集の準備', async ()=>{
+        if(!fileHandle) fileHandle = await dataDir.getFileHandle(currentName);
+        const f = await fileHandle.getFile();
+        const text = await f.text();
+        const obj = normalizeState(parseDataText(text));
+        state = obj; lastKnownModified = f.lastModified;
+        // 自動バックアップ: その日のバックアップがまだなければ、編集を始める前の状態を1つ取る。
+        // 何人が編集しても1日1つになるよう、本体の中の「最後に毎日のバックアップを取った日」(meta.lastDailyBackup)で決める
+        // (以前は「バックアップ」フォルダの中を毎回すべて見ていたが、件数が増えると共有サーバーの負担になるのでやめた。2026-12-21)。
+        // 中身は、いま読んだばかりの文字をそのまま使い、もう一度は読まない。
+        if(obj.meta.lastDailyBackup !== todayYmd()){
+          try{ await takeBackupText(text, bodyYear); tookBackup = true; }catch(e){ backupErr = e; }
+        }
+      });
+    }catch(e){
+      if(e.name==='NotFoundError') $('eErr').textContent = 'データのフォルダ「'+(dataDir ? dataDir.name : '')+'」に「'+currentName+'」が見つかりませんでした。アプリと同じフォルダを選び直してください(「設定」タブの「データのフォルダを選び直す」)。';
+      else $('eErr').textContent = serverErrText(e, 'データファイルを読み直せませんでした。', '共有サーバーにつながっているか確かめてください。');
+      return;
+    }
+    $('eErr').textContent = '';
+    if(backupErr && !confirm('今日のバックアップを取れませんでした。\n('+backupErr.message+')\n\nデータのフォルダの中に「'+CONFIG.backupFolder+'」フォルダを作れるか(書き込む権限があるか)確かめてください。\n\nバックアップなしで編集を始めますか？')) return;
+    if(tookBackup) state.meta.lastDailyBackup = todayYmd();   // このあと編集中の印と一緒に保存する
   }
   if(isLockFresh(state.editLock) && state.editLock.by !== name){
     if(!confirm('⚠ いま '+sensei(state.editLock.by)+'が編集中です。\n\n同時に編集すると、どちらかの入力が消えてしまいます。\nふつうは、相手が「編集を終える」まで待ってください。\n\nそれでも編集を始めますか？(相手がブラウザを閉じ忘れている場合など)')){ closeOverlay('editOverlay'); renderAll(); return; }
@@ -572,16 +670,17 @@ async function startEditing(){
   closeOverlay('editOverlay');
   renderAll();
   if(fileHandle && !isSample){
-    try{ await writeFile({force:true}); lastLockStamp = Date.now(); }
-    catch(e){ setStatus('保存できませんでした', 'dirty'); alert('データファイルに書き込めませんでした。\n'+e.message+'\n\n共有サーバーのフォルダに書き込む権限があるか確かめてください。'); }
+    try{ await saveNow('編集中の印の保存', { force:true }); }
+    catch(e){ setStatus('保存できませんでした', 'dirty'); alert(serverErrText(e, 'データファイルに書き込めませんでした。', '共有サーバーのフォルダに書き込む権限があるか確かめてください。')); }
   }
 }
 async function stopEditing(){
   clearTimeout(autosaveTimer);
+  if(fileHandle && !isSample && serverIsBusy()){ alert(serverBusyMessage()); return; }
   state.editLock = { active:false, since:null, by:'', session:'' };
   if(fileHandle && !isSample){
-    try{ const ok = await writeFile(); if(ok===false) return; }
-    catch(e){ alert('保存できませんでした。\n'+e.message+'\n\n共有サーバーにつながっているか確かめてから、もう一度「編集を終える」を押してください。'); state.editLock = { active:true, since:new Date().toISOString(), by:editorName(), session:SESSION_ID }; return; }
+    try{ const ok = await saveNow('編集を終える'); if(ok===false){ state.editLock = { active:true, since:new Date().toISOString(), by:editorName(), session:SESSION_ID }; return; } }
+    catch(e){ alert(serverErrText(e, '保存できませんでした。', '共有サーバーにつながっているか確かめてから、もう一度「編集を終える」を押してください。')); state.editLock = { active:true, since:new Date().toISOString(), by:editorName(), session:SESSION_ID }; return; }
   } else if(!isSample && dirty){
     if(!confirm('まだ保存していません。保存せずに編集を終えると、入力した内容は消えます。\n(「キャンセル」を押してから「保存」を押してください)\n\n保存せずに終えますか？')) { state.editLock.active = true; return; }
   }
@@ -595,15 +694,24 @@ $('eName').addEventListener('keydown', e=>{ if(e.key==='Enter') startEditing(); 
 $('btnSave').addEventListener('click', doSave);
 $('btnReload').addEventListener('click', async ()=>{
   if(!state || editing || isSample) return;
-  try{ await reloadCurrent(); setStatus('最新の内容を読み込みました', 'saved'); }
-  catch(e){ alert('読み直せませんでした。\n'+e.message); }
+  try{ await runServerTask('読み直し', reloadCurrent); setStatus('最新の内容を読み込みました', 'saved'); }
+  catch(e){ alert(serverErrText(e, '読み直せませんでした。')); }
 });
-// 編集中は、入力がなくても定期的に「編集中」の印を保存し直す(ほかの先生に編集中だと伝わり続けるように)
+// 編集中は、入力がなくても定期的に「編集中」の印を保存し直す(ほかの先生に編集中だと伝わり続けるように)。
+// 前の読み書きが終わっていなければ、重ねずに次の1分を待つ。ほかの人の保存と食い違ったときは、ここでは書かない(確かめは「保存」で)
+let heartbeatBusy = false;
 setInterval(async ()=>{
-  if(!editing || !fileHandle || isSample) return;
+  if(!editing || !fileHandle || isSample || heartbeatBusy || serverIsBusy()) return;
   if(Date.now() - lastLockStamp < CONFIG.heartbeatMinutes*60*1000) return;
+  heartbeatBusy = true;
+  const keep = state.editLock.since;
   state.editLock.since = new Date().toISOString();
-  try{ if(await writeFile() !== false) lastLockStamp = Date.now(); }catch(e){ setStatus('共有サーバーに書き込めません', 'dirty'); }
+  try{
+    const r = await runServerTask('編集中の印の保存', ()=>writeFile());
+    if(r===true) lastLockStamp = Date.now();
+    else if(r && r.conflict){ state.editLock.since = keep; setStatus('ほかの場所で保存されています。「保存」を押して確かめてください', 'dirty'); }
+  }catch(e){ setStatus('共有サーバーに書き込めません', 'dirty'); }
+  finally{ heartbeatBusy = false; }
 }, 60*1000);
 // 閲覧中は、ほかの先生の「編集中」の表示が古くなったら消えるように、ときどき上の帯を描き直す
 setInterval(()=>{ if(state && !editing) renderTop(); }, 60*1000);
